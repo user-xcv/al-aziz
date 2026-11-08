@@ -1,8 +1,54 @@
 // ============================================
-// ORDER OCR SERVICE — AI Vision orqali qo'lyozma buyurtmadan ma'lumot ajratish
+// ORDER OCR SERVICE — Groq Vision API (bepul) orqali
+// mebel sexi qo'lyozma buyurtmadan ma'lumot ajratish
+// Model: qwen/qwen3.8-27b (vision qo'llab-quvvatlaydi)
 // ============================================
-// Kerakli .env o'zgaruvchilari:
-// VITE_GEMINI_API_KEY=...   yoki   VITE_OPENAI_API_KEY=...
+// Kerakli .env o'zgaruvchisi:
+// VITE_GROQ_API_KEY=...
+// Kalit: https://console.groq.com/keys
+
+const GROQ_MODEL = 'qwen/qwen3.8-27b'
+const GROQ_API_URL = 'https://api.groq.com/openai/v1/chat/completions'
+
+const SYSTEM_PROMPT = `Siz mebel sexi daftarlaridagi qo'lyozma buyurtmalarni o'qiydigan mutaxassisiz. Rasmdagi yozuvlar har xil qo'lyozmada, qiyshiq yoki qisqartma bo'lishi mumkin.
+
+Quyidagi qisqartmalarni to'g'ri va aniq tushunib, mos keladigan kalitlarga ajrating:
+- "t", "tesh", "sverleniye", "teshik" -> piercing (teshik ochish)
+- "prischatka", "kormka", "kr", "kromka", "primka" -> kromka
+- "r", "rover", "frez", "frezerovka" -> rover
+- "b", "bazis", "kesim", "kasa", "raskroy" -> bazis (kesish)
+- "master", "usta", "masterfee" -> masterfee
+
+Rasmdan ma'lumotlarni o'qib, FAQAT quyidagi JSON formatida javob qaytar:
+{
+  "client_name": "Mijoz ismi (agar yozilgan bo'lsa)",
+  "phone_number": "Telefon (agar bo'lsa)",
+  "materials": [
+    {
+      "material_name": "Material nomi",
+      "count": 1,
+      "price": 0,
+      "format_name": "Format turi"
+    }
+  ],
+  "services": {
+    "bazis": 0,
+    "cutting": 0,
+    "kromka": 0,
+    "piercing": 0,
+    "rover": 0,
+    "masterfee": 0,
+    "sparas": 0,
+    "anotherexpenses": 0
+  },
+  "opening_paid": 0
+}
+
+Qoida:
+- Agar maydon topilmasa, 0 yoki bo'sh satr qaytaring.
+- "sparas" zapchast/xarajatlar summasi, "masterfee" usta haqi, "anotherexpenses" boshqa xarajatlar.
+- "opening_paid" — mijozdan oldindan olingan pul (avans).
+- Boshqa matn yozmang, faqat JSON qaytar.`
 
 const fileToBase64 = (file) => {
   return new Promise((resolve, reject) => {
@@ -16,109 +62,109 @@ const fileToBase64 = (file) => {
   })
 }
 
-const buildPrompt = () => `
-Siz buyurtma cheki yoki qo‘lyozma variantdan ma'lumotlarni ajratib oluvchi AI yordamchisiz.
-Rasmdan quyidagi ma'lumotlarni FAQAT JSON formatida chiqaring:
+// Rasmni token tejash uchun oldindan kichraytiradi (maks. 1024px, JPEG)
+const MAX_IMAGE_DIMENSION = 1024
 
-{
-  "client_name": "Mijoz ismi",
-  "phone": "Telefon raqami",
-  "initial_payment": 0,
-  "materials": [
-    {"name": "Material nomi", "count": 1, "price": 10000}
-  ],
-  "services": {
-    "bazis": 0,
-    "cutting": 0,
-    "kromka": 0,
-    "piercing": 0,
-    "rover": 0
-  },
-  "expenses": {
-    "masterfee": 0,
-    "spares": 0,
-    "anotherexpenses": 0
- }
-}
-
-Agar maydon topilmasa, 0 yoki null qaytaring. Boshqa matn yozmang, faqat JSON.
-`
-
-export const extractOrderFromImage = async (file, apiKey, provider = 'gemini') => {
-  if (!apiKey) {
-    throw new Error('AI Vision API kaliti sozlanmagan. VITE_GEMINI_API_KEY yoki VITE_OPENAI_API_KEY ni kiriting.')
-  }
-
-  const base64 = await fileToBase64(file)
-
-  if (provider === 'gemini') {
-    const response = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash-latest:generateContent?key=${apiKey}`,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          contents: [
-            {
-              parts: [
-                { text: buildPrompt() },
-                { inline_data: { mime_type: file.type, data: base64 } }
-              ]
-            }
-          ]
-        })
+const resizeImageForOcr = (file) => {
+  return new Promise((resolve) => {
+    const img = new Image()
+    const objectUrl = URL.createObjectURL(file)
+    img.onload = () => {
+      URL.revokeObjectURL(objectUrl)
+      const scale = Math.min(1, MAX_IMAGE_DIMENSION / Math.max(img.width, img.height))
+      if (scale === 1) {
+        resolve(file)
+        return
       }
-    )
-
-    if (!response.ok) {
-      throw new Error('Gemini Vision API xatosi: ' + response.statusText)
+      const canvas = document.createElement('canvas')
+      canvas.width = Math.round(img.width * scale)
+      canvas.height = Math.round(img.height * scale)
+      const ctx = canvas.getContext('2d')
+      ctx.drawImage(img, 0, 0, canvas.width, canvas.height)
+      canvas.toBlob(
+        (blob) => resolve(blob || file),
+        'image/jpeg',
+        0.8,
+      )
     }
-
-    const data = await response.json()
-    const text = data.candidates?.[0]?.content?.parts?.[0]?.text || '{}'
-    const jsonText = text.replace(/```json/g, '').replace(/```/g, '').trim()
-    return JSON.parse(jsonText)
-  }
-
-  if (provider === 'openai') {
-    const response = await fetch('https://api.openai.com/v1/chat/completions', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${apiKey}`
-      },
-      body: JSON.stringify({
-        model: 'gpt-4o-mini',
-        messages: [
-          {
-            role: 'user',
-            content: [
-              { type: 'text', text: buildPrompt() },
-              { type: 'image_url', image_url: { url: `data:${file.type};base64,${base64}` } }
-            ]
-          }
-        ],
-        max_tokens: 1000
-      })
-    })
-
-    if (!response.ok) {
-      throw new Error('OpenAI Vision API xatosi: ' + response.statusText)
+    img.onerror = () => {
+      URL.revokeObjectURL(objectUrl)
+      resolve(file)
     }
-
-    const data = await response.json()
-    const text = data.choices?.[0]?.message?.content || '{}'
-    const jsonText = text.replace(/```json/g, '').replace(/```/g, '').trim()
-    return JSON.parse(jsonText)
-  }
-
-  throw new Error('Noma‘lum AI provayder: ' + provider)
+    img.src = objectUrl
+  })
 }
 
-export const detectProvider = () => {
-  const geminiKey = import.meta.env.VITE_GEMINI_API_KEY
-  const openaiKey = import.meta.env.VITE_OPENAI_API_KEY
-  if (geminiKey) return 'gemini'
-  if (openaiKey) return 'openai'
-  return null
+const extractJson = (text) => {
+  const jsonText = String(text || '')
+    .replace(/```json/gi, '')
+    .replace(/```/g, '')
+    .trim()
+  return JSON.parse(jsonText)
 }
+
+export const getOcrApiKey = () => import.meta.env.VITE_GROQ_API_KEY || null
+
+export const hasOcrApiKey = () => Boolean(getOcrApiKey())
+
+// Groq Vision API orqali rasmdan buyurtma ma'lumotlarini ajratadi
+// (Groq OpenAI bilan mos API formatini ishlatadi)
+export const extractOrderFromImage = async (file, apiKey = getOcrApiKey()) => {
+  if (!apiKey) {
+    throw new Error('AI Vision API kaliti sozlanmagan. VITE_GROQ_API_KEY ni .env ga kiriting.')
+  }
+
+  const processedFile = await resizeImageForOcr(file)
+  const base64 = await fileToBase64(processedFile)
+
+  const response = await fetch(GROQ_API_URL, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${apiKey}`,
+    },
+    body: JSON.stringify({
+      model: GROQ_MODEL,
+      messages: [
+        {
+          role: 'system',
+          content: SYSTEM_PROMPT,
+        },
+        {
+          role: 'user',
+          content: [
+            {
+              type: 'text',
+              text: 'Quyidagi rasmda mebel sexi buyurtma daftari yozuvi bor. Undagi ma’lumotlarni o‘qing va ko‘rsatilgan JSON formatida qaytaring.',
+            },
+            {
+              type: 'image_url',
+              image_url: { url: `data:${processedFile.type || file.type};base64,${base64}` },
+            },
+          ],
+        },
+      ],
+      max_tokens: 800,
+      temperature: 0,
+      response_format: { type: 'json_object' },
+    }),
+  })
+
+  if (!response.ok) {
+    let message = response.statusText
+    try {
+      const errData = await response.json()
+      message = errData?.error?.message || message
+    } catch {
+      // statusText ishlatiladi
+    }
+    throw new Error(`Groq Vision API xatosi: ${message}`)
+  }
+
+  const data = await response.json()
+  const text = data.choices?.[0]?.message?.content || '{}'
+  return extractJson(text)
+}
+
+// UI da provider badge uchun
+export const detectProvider = () => (hasOcrApiKey() ? 'groq' : null)

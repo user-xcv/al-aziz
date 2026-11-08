@@ -1,11 +1,11 @@
-import React, { useMemo, useState } from 'react'
+import React, { useState } from 'react'
 import { useDispatch, useSelector } from 'react-redux'
 import { createOrder } from './orderThunk'
 import { matchesFormat } from '../wareHouse/wareHouseService'
 import { createClient } from '../clients/clientsThunk'
 import { calculateOrderTotals } from './orderCalculations'
 import { formatOrderSubmitError, validateOrderDraft } from './orderSubmission'
-import { extractOrderFromImage, detectProvider } from './orderOcrService'
+import { extractOrderFromImage, hasOcrApiKey } from './orderOcrService'
 import {
   getFormatsForCategory,
   getMaterialSelectionTotals,
@@ -17,13 +17,12 @@ import {
   HandCoins,
   HelpCircle,
   Image,
-  ImageMinus,
+  Layers,
   Loader2,
   Monitor,
   PackagePlus,
   PlusCircle,
   Scissors,
-  Save,
   Sparkles,
   User,
   Wrench,
@@ -108,21 +107,9 @@ const OrderForm = () => {
   const [ocrPreview, setOcrPreview] = useState('')
   const [ocrData, setOcrData] = useState(null)
   const [ocrLoading, setOcrLoading] = useState(false)
-  const [ocrProvider, setOcrProvider] = useState(detectProvider())
+  const ocrProvider = hasOcrApiKey() ? 'groq' : null
   const [ocrModalOpen, setOcrModalOpen] = useState(false)
 
-
-  const handleChange = (e) => {
-    const { name, value } = e.target
-    const parsedValue = sanitizeNumericInput(value)
-
-    setForm({
-      ...form,
-      [name]: parsedValue === '' ? '' : Number(parsedValue),
-    })
-    setSubmitError('')
-    setSubmitSuccess('')
-  }
 
   const handleCurrencyInput = (e) => {
     const { name, value } = e.target
@@ -152,19 +139,14 @@ const OrderForm = () => {
   // OCR: AI orqali rasmdan ma'lumotlarni ajratish
   const handleOcrExtract = async () => {
     if (!ocrFile) return
-    const provider = ocrProvider || detectProvider()
-    if (!provider) {
-      setSubmitError('AI Vision API kaliti sozlanmagan. VITE_GEMINI_API_KEY yoki VITE_OPENAI_API_KEY ni .env ga kiriting.')
+    if (!hasOcrApiKey()) {
+      setSubmitError('AI Vision API kaliti sozlanmagan. VITE_GROQ_API_KEY ni .env ga kiriting.')
       return
     }
     setOcrLoading(true)
     setSubmitError('')
     try {
-      const apiKey =
-        provider === 'gemini'
-          ? import.meta.env.VITE_GEMINI_API_KEY
-          : import.meta.env.VITE_OPENAI_API_KEY
-      const data = await extractOrderFromImage(ocrFile, apiKey, provider)
+      const data = await extractOrderFromImage(ocrFile)
       setOcrData(data)
       setOcrModalOpen(true)
     } catch (err) {
@@ -178,47 +160,93 @@ const OrderForm = () => {
   const applyOcrData = () => {
     if (!ocrData) return
 
+    const nextForm = { ...form }
+    let hasChanges = false
+
     // Mijoz ismi va telefon
     if (ocrData.client_name) {
-      setForm((prev) => ({ ...prev, name: ocrData.client_name }))
+      nextForm.name = String(ocrData.client_name)
+      hasChanges = true
     }
-    if (ocrData.phone) {
-      setForm((prev) => ({ ...prev, phone_number: ocrData.phone }))
+    if (ocrData.phone_number) {
+      nextForm.phone_number = String(ocrData.phone_number)
+      hasChanges = true
     }
-    if (ocrData.initial_payment != null) {
-      setForm((prev) => ({ ...prev, overallmoney: String(ocrData.initial_payment) }))
-    }
-
-    // Ichki xarajatlar
-    if (ocrData.expenses) {
-      if (ocrData.expenses.masterfee != null) {
-        setForm((prev) => ({ ...prev, masterfee: String(ocrData.expenses.masterfee) }))
-      }
-      if (ocrData.expenses.spares != null) {
-        setForm((prev) => ({ ...prev, spares: String(ocrData.expenses.spares) }))
-      }
-      if (ocrData.expenses.anotherexpenses != null) {
-        setForm((prev) => ({ ...prev, anotherexpenses: String(ocrData.expenses.anotherexpenses) }))
-      }
+    if (ocrData.opening_paid != null && Number(ocrData.opening_paid) !== 0) {
+      nextForm.overallmoney = String(ocrData.opening_paid)
+      hasChanges = true
     }
 
-    // Xizmatlar
+    // Xizmatlar va qo'shimcha xarajatlar (services ichida barchasi)
+    const serviceMap = {
+      bazis: 'bazis',
+      cutting: 'cutting',
+      kromka: 'kromka',
+      piercing: 'piercing',
+      rover: 'rover',
+      masterfee: 'masterfee',
+      sparas: 'spares',
+      anotherexpenses: 'anotherexpenses',
+    }
     if (ocrData.services) {
-      if (ocrData.services.bazis != null) {
-        setForm((prev) => ({ ...prev, bazis: String(ocrData.services.bazis) }))
+      for (const [ocrKey, formKey] of Object.entries(serviceMap)) {
+        const value = ocrData.services[ocrKey]
+        if (value != null && Number(value) !== 0) {
+          nextForm[formKey] = String(value)
+          hasChanges = true
+        }
       }
-      if (ocrData.services.cutting != null) {
-        setForm((prev) => ({ ...prev, cutting: String(ocrData.services.cutting) }))
+    }
+
+    if (hasChanges) {
+      setForm(nextForm)
+    }
+
+    // Materiallarni ombordagi materiallarga moslashtirib, qatorlarga qo'shish
+    const normalize = (value) => String(value || '').toLowerCase().replace(/\s+/g, ' ').trim()
+    const ocrMaterials = Array.isArray(ocrData.materials) ? ocrData.materials : []
+    const matchedLines = []
+
+    for (const ocrMaterial of ocrMaterials) {
+      const searchName = normalize(ocrMaterial?.material_name)
+      if (!searchName) continue
+
+      // Ombordagi materialni nom bo'yicha qidirish (ikki tomonlama qismiy moslik)
+      const item = materials.find((material) => {
+        const materialName = normalize(material.name)
+        return materialName && (searchName.includes(materialName) || materialName.includes(searchName))
+      })
+      if (!item) continue
+
+      const formats = getFormatsForCategory(categories, item.category_id)
+
+      // Format: avval materialning o'z format_id/format nomi, keyin OCR format_name bo'yicha
+      let formatId = item.format_id ?? null
+      if (!formatId && item.format) {
+        const byLegacy = formats.find((f) => normalize(f.name) === normalize(item.format))
+        formatId = byLegacy?.id ?? null
       }
-      if (ocrData.services.kromka != null) {
-        setForm((prev) => ({ ...prev, kromka: String(ocrData.services.kromka) }))
+      if (!formatId && ocrMaterial?.format_name) {
+        const formatSearch = normalize(ocrMaterial.format_name)
+        const byName = formats.find((f) => {
+          const fName = normalize(f.name)
+          return fName && (formatSearch.includes(fName) || fName.includes(formatSearch))
+        })
+        formatId = byName?.id ?? null
       }
-      if (ocrData.services.piercing != null) {
-        setForm((prev) => ({ ...prev, piercing: String(ocrData.services.piercing) }))
-      }
-      if (ocrData.services.rover != null) {
-        setForm((prev) => ({ ...prev, rover: String(ocrData.services.rover) }))
-      }
+
+      matchedLines.push({
+        categoryId: item.category_id ?? '',
+        formatId: formatId ?? '',
+        materialId: item.id,
+        count: ocrMaterial?.count != null ? String(ocrMaterial.count) : '',
+        customMarkup: '',
+      })
+    }
+
+    if (matchedLines.length > 0) {
+      setLines((prev) => [...prev.filter((line) => line.materialId || line.categoryId), ...matchedLines])
+      setOpen(true)
     }
 
     setOcrModalOpen(false)
@@ -827,11 +855,11 @@ const OrderForm = () => {
               </div>
               <div>
                 <p className="text-[10px] text-slate-500">Telefon</p>
-                <p className="font-semibold text-slate-800">{ocrData.phone || '—'}</p>
+                <p className="font-semibold text-slate-800">{ocrData.phone_number || '—'}</p>
               </div>
               <div>
                 <p className="text-[10px] text-slate-500">Olingan avans</p>
-                <p className="font-semibold text-slate-800">{ocrData.initial_payment ? ocrData.initial_payment.toLocaleString('uz-UZ') : '—'} so'm</p>
+                <p className="font-semibold text-slate-800">{ocrData.opening_paid ? Number(ocrData.opening_paid).toLocaleString('uz-UZ') : '—'} so'm</p>
               </div>
             </div>
 
@@ -841,10 +869,12 @@ const OrderForm = () => {
                 {ocrData.materials?.length > 0 ? (
                   ocrData.materials.map((m, i) => (
                     <div key={i} className="flex justify-between text-[10px]">
-                      <span className="text-slate-600">{m.name}</span>
+                      <span className="text-slate-600">
+                        {m.material_name}{m.format_name ? ` · ${m.format_name}` : ''}
+                      </span>
                       <span className="font-bold text-slate-800">
-                        {m.count ? m.count.toLocaleString('uz-UZ') : '—'} dona ·
-                        {m.price ? m.price.toLocaleString('uz-UZ') : '—'} so'm
+                        {m.count ? Number(m.count).toLocaleString('uz-UZ') : '—'} dona ·
+                        {m.price ? Number(m.price).toLocaleString('uz-UZ') : '—'} so'm
                       </span>
                     </div>
                   ))
@@ -861,21 +891,7 @@ const OrderForm = () => {
                   <div key={key} className="flex justify-between text-[10px]">
                     <span className="text-slate-600 capitalize">{key}</span>
                     <span className="font-bold text-slate-800">
-                      {val != null ? val.toLocaleString('uz-UZ') : '—'}
-                    </span>
-                  </div>
-                ))}
-              </div>
-            </div>
-
-            <div>
-              <p className="text-[10px] font-bold text-slate-600 mb-1">Ichki xarajatlar:</p>
-              <div className="grid grid-cols-2 gap-1">
-                {Object.entries(ocrData.expenses || {}).map(([key, val]) => (
-                  <div key={key} className="flex justify-between text-[10px]">
-                    <span className="text-slate-600 capitalize">{key}</span>
-                    <span className="font-bold text-slate-800">
-                      {val != null ? val.toLocaleString('uz-UZ') : '—'}
+                      {val != null ? Number(val).toLocaleString('uz-UZ') : '—'}
                     </span>
                   </div>
                 ))}
